@@ -62,6 +62,19 @@ def hwe_plot_tables(hardy: pd.DataFrame, kept: set) -> dict:
     }
 
 
+def _cleanup_bfile(data: GenotypeData, bfile_data: GenotypeData) -> None:
+    """Remove a temporary bfile and its work directory when we created it."""
+    if bfile_data.path == data.path:
+        return
+
+    for ext in (".bed", ".bim", ".fam"):
+        Path(f"{bfile_data.path}{ext}").unlink(missing_ok=True)
+
+    work_dir = bfile_data.path.parent
+    if work_dir.exists() and not any(work_dir.iterdir()):
+        work_dir.rmdir()
+
+
 def filter_hwe(
     data: GenotypeData,
     config: HWEConfig,
@@ -176,12 +189,7 @@ def filter_hwe(
                 if temp_file.exists():
                     temp_file.unlink()
 
-            # Cleanup bfiles if we created them
-            if bfile_data.path != data.path:
-                for ext in [".bed", ".bim", ".fam"]:
-                    bfile = Path(f"{bfile_data.path}{ext}")
-                    if bfile.exists():
-                        bfile.unlink()
+            _cleanup_bfile(data, bfile_data)
 
             logger.info(f"HWE filtering complete: {variants_removed} variants removed")
 
@@ -201,12 +209,7 @@ def filter_hwe(
             for ext in (".hwe", ".hh", ".log"):
                 Path(f"{hardy_tmp}{ext}").unlink(missing_ok=True)
 
-            # Cleanup bfiles if we created them
-            if bfile_data.path != data.path:
-                for ext in [".bed", ".bim", ".fam"]:
-                    bfile = Path(f"{bfile_data.path}{ext}")
-                    if bfile.exists():
-                        bfile.unlink()
+            _cleanup_bfile(data, bfile_data)
 
             raise QCError(
                 f"HWE test failed. {RAW_LOG_HINT}"
