@@ -10,6 +10,7 @@ pointer:
 | Test suite, parity harness, real-cohort runs | `TESTING.md` |
 | What changed in 2.0 and why | `MIGRATION_2.0.md` |
 | Tracked remaining work | [GitHub issues](https://github.com/dvitale199/GenoTools/issues) |
+| Plans for multi-issue work | `docs/plans/` |
 | Refactor history (rounds 1-24, closed) | `docs/history/REFACTOR.md` |
 | JSON report shape | `docs/json_output_overview.md` |
 
@@ -200,6 +201,11 @@ Seven touch points. Miss one and the step silently never runs.
 - **`docs/history/REFACTOR.md`:** closed as of 2026-09-15 and no longer
   appended to. Remaining work moved to GitHub issues; the item -> issue mapping
   is in that file's header. Open a new issue rather than a tracker item.
+- **Plans go in `docs/plans/`.** Work that spans more than one issue starts
+  with a plan doc there: the problem, goals, scope and the ordered work items.
+  Then file one issue per work item, attached as sub-issues of a tracking
+  issue that links the plan, and open one PR per issue. Update the plan in a
+  PR when the scope changes.
 - **No `docs/superpowers/`.** The plan/spec workflow that wrote into it was
-  retired on 2026-09-15 and the directory deleted. Do not recreate it, and do
-  not write plan or design-spec files into the repo — the issue is the plan.
+  retired on 2026-09-15 and the directory deleted. Do not recreate it; plans
+  go in `docs/plans/` instead.
