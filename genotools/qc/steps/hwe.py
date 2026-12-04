@@ -24,7 +24,7 @@ import pandas as pd
 
 from genotools.core.exceptions import QCError, ValidationError
 from genotools.core.executors import emptying_filter, run_plink, run_plink2
-from genotools.core.genotypes import GenotypeData
+from genotools.core.genotypes import GenotypeData, cleanup_bfile
 from genotools.core.logging import RAW_LOG_HINT, get_logger, step_context
 from genotools.qc.config import HWEConfig
 from genotools.qc.plot_data import failing_rows, pvalue_histogram, write_plot_data
@@ -60,19 +60,6 @@ def hwe_plot_tables(hardy: pd.DataFrame, kept: set) -> dict:
             ascending=True,
         ),
     }
-
-
-def _cleanup_bfile(data: GenotypeData, bfile_data: GenotypeData) -> None:
-    """Remove a temporary bfile and its work directory when we created it."""
-    if bfile_data.path == data.path:
-        return
-
-    for ext in (".bed", ".bim", ".fam"):
-        Path(f"{bfile_data.path}{ext}").unlink(missing_ok=True)
-
-    work_dir = bfile_data.path.parent
-    if work_dir.exists() and not any(work_dir.iterdir()):
-        work_dir.rmdir()
 
 
 def filter_hwe(
@@ -118,99 +105,97 @@ def filter_hwe(
 
         # Convert to bfile for PLINK 1.9 --hwe
         bfile_data = data.ensure_bfile(out_path.parent / f"{out_path.name}_bfile")
+        try:
+            # Get initial variant count
+            initial_variant_count = data.variant_count
 
-        # Get initial variant count
-        initial_variant_count = data.variant_count
+            # Create temp file names
+            hwe_tmp = out_path.parent / f"{out_path.name}_hwe_tmp"
 
-        # Create temp file names
-        hwe_tmp = out_path.parent / f"{out_path.name}_hwe_tmp"
+            # Build PLINK 1.9 command
+            extra_args = ["--hwe", str(config.hwe_threshold), "--write-snplist"]
+            if config.filter_controls:
+                extra_args.insert(0, "--filter-controls")
 
-        # Build PLINK 1.9 command
-        extra_args = ["--hwe", str(config.hwe_threshold), "--write-snplist"]
-        if config.filter_controls:
-            extra_args.insert(0, "--filter-controls")
-
-        # Run PLINK 1.9 --hwe
-        run_plink(
-            input_path=bfile_data.path,
-            output_path=hwe_tmp,
-            input_format="bfile",
-            extra_args=extra_args,
-        )
-
-        # HWE p-values, for plotting. --hardy reports every test PLINK
-        # computes (ALL, AFF, UNAFF on case/control data).
-        hardy_tmp = out_path.parent / f"{out_path.name}_hardy_tmp"
-        hardy_args = ["--hardy"]
-        if config.filter_controls:
-            hardy_args.insert(0, "--filter-controls")
-        run_plink(
-            input_path=bfile_data.path,
-            output_path=hardy_tmp,
-            input_format="bfile",
-            extra_args=hardy_args,
-        )
-
-        snplist_file = Path(f"{hwe_tmp}.snplist")
-        if snplist_file.exists():
-            # Extract passing variants and convert back to pfile
-            with emptying_filter(
-                snplist_file.stat().st_size == 0, "variants", out_path
-            ):
-                run_plink2(
-                    input_path=bfile_data.path,
-                    output_path=out_path,
-                    input_format="bfile",
-                    extra_args=["--extract", str(snplist_file)],
-                )
-
-            # Load output
-            output = GenotypeData.from_path(out_path)
-            variants_removed = initial_variant_count - output.variant_count
-
-            hardy_file = Path(f"{hardy_tmp}.hwe")
-            plot_tables = {}
-            if hardy_file.exists():
-                hardy = pd.read_csv(
-                    hardy_file, sep=r"\s+", usecols=["SNP", "TEST", "P"], dtype={"SNP": str}
-                )
-                kept = set(pd.read_csv(snplist_file, header=None, dtype=str)[0])
-                plot_tables = hwe_plot_tables(hardy, kept)
-
-            # Cleanup temp files
-            for temp_file in [
-                snplist_file,
-                Path(f"{hwe_tmp}.hh"),
-                Path(f"{hwe_tmp}.log"),
-                Path(f"{hardy_tmp}.hwe"),
-                Path(f"{hardy_tmp}.hh"),
-                Path(f"{hardy_tmp}.log"),
-            ]:
-                if temp_file.exists():
-                    temp_file.unlink()
-
-            _cleanup_bfile(data, bfile_data)
-
-            logger.info(f"HWE filtering complete: {variants_removed} variants removed")
-
-            return FilterResult(
-                output=output,
-                samples_removed=0,
-                variants_removed=variants_removed,
-                metrics={
-                    "hwe_removed_count": variants_removed,
-                },
-                log="",
-                pruned_samples_file=None,
-                plot_data=write_plot_data(plot_tables, out_path),
-                step_name=step_name,
+            # Run PLINK 1.9 --hwe
+            run_plink(
+                input_path=bfile_data.path,
+                output_path=hwe_tmp,
+                input_format="bfile",
+                extra_args=extra_args,
             )
-        else:
-            for ext in (".hwe", ".hh", ".log"):
-                Path(f"{hardy_tmp}{ext}").unlink(missing_ok=True)
 
-            _cleanup_bfile(data, bfile_data)
-
-            raise QCError(
-                f"HWE test failed. {RAW_LOG_HINT}"
+            # HWE p-values, for plotting. --hardy reports every test PLINK
+            # computes (ALL, AFF, UNAFF on case/control data).
+            hardy_tmp = out_path.parent / f"{out_path.name}_hardy_tmp"
+            hardy_args = ["--hardy"]
+            if config.filter_controls:
+                hardy_args.insert(0, "--filter-controls")
+            run_plink(
+                input_path=bfile_data.path,
+                output_path=hardy_tmp,
+                input_format="bfile",
+                extra_args=hardy_args,
             )
+
+            snplist_file = Path(f"{hwe_tmp}.snplist")
+            if snplist_file.exists():
+                # Extract passing variants and convert back to pfile
+                with emptying_filter(
+                    snplist_file.stat().st_size == 0, "variants", out_path
+                ):
+                    run_plink2(
+                        input_path=bfile_data.path,
+                        output_path=out_path,
+                        input_format="bfile",
+                        extra_args=["--extract", str(snplist_file)],
+                    )
+
+                # Load output
+                output = GenotypeData.from_path(out_path)
+                variants_removed = initial_variant_count - output.variant_count
+
+                hardy_file = Path(f"{hardy_tmp}.hwe")
+                plot_tables = {}
+                if hardy_file.exists():
+                    hardy = pd.read_csv(
+                        hardy_file, sep=r"\s+", usecols=["SNP", "TEST", "P"], dtype={"SNP": str}
+                    )
+                    kept = set(pd.read_csv(snplist_file, header=None, dtype=str)[0])
+                    plot_tables = hwe_plot_tables(hardy, kept)
+
+                # Cleanup temp files
+                for temp_file in [
+                    snplist_file,
+                    Path(f"{hwe_tmp}.hh"),
+                    Path(f"{hwe_tmp}.log"),
+                    Path(f"{hardy_tmp}.hwe"),
+                    Path(f"{hardy_tmp}.hh"),
+                    Path(f"{hardy_tmp}.log"),
+                ]:
+                    if temp_file.exists():
+                        temp_file.unlink()
+
+                logger.info(f"HWE filtering complete: {variants_removed} variants removed")
+
+                return FilterResult(
+                    output=output,
+                    samples_removed=0,
+                    variants_removed=variants_removed,
+                    metrics={
+                        "hwe_removed_count": variants_removed,
+                    },
+                    log="",
+                    pruned_samples_file=None,
+                    plot_data=write_plot_data(plot_tables, out_path),
+                    step_name=step_name,
+                )
+            else:
+                for ext in (".hwe", ".hh", ".log"):
+                    Path(f"{hardy_tmp}{ext}").unlink(missing_ok=True)
+
+                raise QCError(
+                    f"HWE test failed. {RAW_LOG_HINT}"
+                )
+        finally:
+            cleanup_bfile(data, bfile_data)

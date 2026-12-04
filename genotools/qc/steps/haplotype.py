@@ -25,7 +25,7 @@ import pandas as pd
 
 from genotools.core.exceptions import QCError, ValidationError
 from genotools.core.executors import emptying_filter, run_plink, run_plink2
-from genotools.core.genotypes import GenotypeData
+from genotools.core.genotypes import GenotypeData, cleanup_bfile
 from genotools.core.logging import RAW_LOG_HINT, get_logger, step_context
 from genotools.qc.config import HaplotypeConfig
 from genotools.qc.plot_data import failing_rows, pvalue_histogram, write_plot_data
@@ -91,123 +91,111 @@ def filter_haplotype(
 
         # Convert to bfile for PLINK 1.9 --test-mishap
         bfile_data = data.ensure_bfile(out_path.parent / f"{out_path.name}_bfile")
+        try:
+            # Get initial variant count
+            initial_variant_count = data.variant_count
 
-        # Get initial variant count
-        initial_variant_count = data.variant_count
-
-        # Adjust threshold for large sample sizes if configured
-        p_threshold = effective_p_threshold(config, data.sample_count)
-        if p_threshold != config.p_threshold:
-            logger.info(
-                f"Adjusted p-threshold for large sample size: {p_threshold:.2e}"
-            )
-
-        logger.info(f"Filtering variants by haplotype missingness (p={p_threshold})")
-
-        # Create temp file names
-        hap_tmp = out_path.parent / f"{out_path.name}_hap_tmp"
-
-        # Run PLINK 1.9 --test-mishap
-        run_plink(
-            input_path=bfile_data.path,
-            output_path=hap_tmp,
-            input_format="bfile",
-            extra_args=["--maf", "0.05", "--test-mishap"],
-        )
-
-        mishap_file = Path(f"{hap_tmp}.missing.hap")
-        if mishap_file.exists():
-            # Read mishap file and identify variants to exclude
-            mis_hap = pd.read_csv(mishap_file, sep=r"\s+", dtype={"SNP": str})
-
-            # Binned over every haplotype test, and the significant tests.
-            # The step also removes each significant test's FLANKING variants,
-            # so `failing` lists the tests, not every variant removed.
-            plot_tables = {
-                "pvalue_bins": pvalue_histogram(mis_hap["P"]),
-                "failing": failing_rows(
-                    mis_hap.loc[:, ["SNP", "HAPLOTYPE", "P", "FLANKING"]],
-                    mis_hap.P <= p_threshold,
-                    "P",
-                    ascending=True,
-                ),
-            }
-
-            # Get reference SNPs (central variants) for significant associations
-            ref_snps = list(mis_hap[mis_hap.P <= p_threshold].loc[:, "SNP"])
-
-            # Get flanking SNPs for significant associations
-            mis_hap_snps = list(
-                mis_hap[mis_hap.P <= p_threshold].loc[:, "FLANKING"].str.split("|")
-            )
-            flanking_snps = [rsid for ls in mis_hap_snps for rsid in ls]
-
-            # Combine reference and flanking SNPs
-            all_snps = ref_snps + flanking_snps
-            snp_df = pd.DataFrame({"snp": all_snps})
-            exclude_file = Path(f"{hap_tmp}.exclude")
-            snp_df["snp"].to_csv(exclude_file, sep="\t", header=False, index=False)
-
-            # Exclude variants and convert back to pfile
-            with emptying_filter(
-                snp_df["snp"].nunique() >= initial_variant_count, "variants", out_path
-            ):
-                run_plink2(
-                    input_path=bfile_data.path,
-                    output_path=out_path,
-                    input_format="bfile",
-                    extra_args=["--exclude", str(exclude_file)],
+            # Adjust threshold for large sample sizes if configured
+            p_threshold = effective_p_threshold(config, data.sample_count)
+            if p_threshold != config.p_threshold:
+                logger.info(
+                    f"Adjusted p-threshold for large sample size: {p_threshold:.2e}"
                 )
 
-            # Load output
-            output = GenotypeData.from_path(out_path)
-            variants_removed = initial_variant_count - output.variant_count
+            logger.info(f"Filtering variants by haplotype missingness (p={p_threshold})")
 
-            # Cleanup temp files
-            for temp_file in [
-                exclude_file,
-                mishap_file,
-                Path(f"{hap_tmp}.hh"),
-                Path(f"{hap_tmp}.log"),
-            ]:
-                if temp_file.exists():
-                    temp_file.unlink()
+            # Create temp file names
+            hap_tmp = out_path.parent / f"{out_path.name}_hap_tmp"
 
-            # Cleanup bfiles if we created them
-            if bfile_data.path != data.path:
-                for ext in [".bed", ".bim", ".fam"]:
-                    bfile = Path(f"{bfile_data.path}{ext}")
-                    if bfile.exists():
-                        bfile.unlink()
-
-            logger.info(
-                f"Haplotype missingness filtering complete: "
-                f"{variants_removed} variants removed"
+            # Run PLINK 1.9 --test-mishap
+            run_plink(
+                input_path=bfile_data.path,
+                output_path=hap_tmp,
+                input_format="bfile",
+                extra_args=["--maf", "0.05", "--test-mishap"],
             )
 
-            return FilterResult(
-                output=output,
-                samples_removed=0,
-                variants_removed=variants_removed,
-                metrics={
-                    "haplotype_removed_count": variants_removed,
-                },
-                # What was applied, adjusted or not: the configured value is
-                # not recoverable from the report once it has been replaced.
-                parameters={"p_threshold": p_threshold},
-                log="",
-                pruned_samples_file=None,
-                plot_data=write_plot_data(plot_tables, out_path),
-                step_name=step_name,
-            )
-        else:
-            # Cleanup bfiles if we created them
-            if bfile_data.path != data.path:
-                for ext in [".bed", ".bim", ".fam"]:
-                    bfile = Path(f"{bfile_data.path}{ext}")
-                    if bfile.exists():
-                        bfile.unlink()
+            mishap_file = Path(f"{hap_tmp}.missing.hap")
+            if mishap_file.exists():
+                # Read mishap file and identify variants to exclude
+                mis_hap = pd.read_csv(mishap_file, sep=r"\s+", dtype={"SNP": str})
 
-            raise QCError(
-                f"Haplotype missingness test failed. {RAW_LOG_HINT}"
-            )
+                # Binned over every haplotype test, and the significant tests.
+                # The step also removes each significant test's FLANKING variants,
+                # so `failing` lists the tests, not every variant removed.
+                plot_tables = {
+                    "pvalue_bins": pvalue_histogram(mis_hap["P"]),
+                    "failing": failing_rows(
+                        mis_hap.loc[:, ["SNP", "HAPLOTYPE", "P", "FLANKING"]],
+                        mis_hap.P <= p_threshold,
+                        "P",
+                        ascending=True,
+                    ),
+                }
+
+                # Get reference SNPs (central variants) for significant associations
+                ref_snps = list(mis_hap[mis_hap.P <= p_threshold].loc[:, "SNP"])
+
+                # Get flanking SNPs for significant associations
+                mis_hap_snps = list(
+                    mis_hap[mis_hap.P <= p_threshold].loc[:, "FLANKING"].str.split("|")
+                )
+                flanking_snps = [rsid for ls in mis_hap_snps for rsid in ls]
+
+                # Combine reference and flanking SNPs
+                all_snps = ref_snps + flanking_snps
+                snp_df = pd.DataFrame({"snp": all_snps})
+                exclude_file = Path(f"{hap_tmp}.exclude")
+                snp_df["snp"].to_csv(exclude_file, sep="\t", header=False, index=False)
+
+                # Exclude variants and convert back to pfile
+                with emptying_filter(
+                    snp_df["snp"].nunique() >= initial_variant_count, "variants", out_path
+                ):
+                    run_plink2(
+                        input_path=bfile_data.path,
+                        output_path=out_path,
+                        input_format="bfile",
+                        extra_args=["--exclude", str(exclude_file)],
+                    )
+
+                # Load output
+                output = GenotypeData.from_path(out_path)
+                variants_removed = initial_variant_count - output.variant_count
+
+                # Cleanup temp files
+                for temp_file in [
+                    exclude_file,
+                    mishap_file,
+                    Path(f"{hap_tmp}.hh"),
+                    Path(f"{hap_tmp}.log"),
+                ]:
+                    if temp_file.exists():
+                        temp_file.unlink()
+
+                logger.info(
+                    f"Haplotype missingness filtering complete: "
+                    f"{variants_removed} variants removed"
+                )
+
+                return FilterResult(
+                    output=output,
+                    samples_removed=0,
+                    variants_removed=variants_removed,
+                    metrics={
+                        "haplotype_removed_count": variants_removed,
+                    },
+                    # What was applied, adjusted or not: the configured value is
+                    # not recoverable from the report once it has been replaced.
+                    parameters={"p_threshold": p_threshold},
+                    log="",
+                    pruned_samples_file=None,
+                    plot_data=write_plot_data(plot_tables, out_path),
+                    step_name=step_name,
+                )
+            else:
+                raise QCError(
+                    f"Haplotype missingness test failed. {RAW_LOG_HINT}"
+                )
+        finally:
+            cleanup_bfile(data, bfile_data)

@@ -27,7 +27,7 @@ import pandas as pd
 
 from genotools.core.exceptions import QCError, ValidationError
 from genotools.core.executors import run_command, run_plink2, get_king
-from genotools.core.genotypes import GenotypeData
+from genotools.core.genotypes import GenotypeData, cleanup_bfile
 from genotools.core.logging import get_logger, step_context
 from genotools.qc.config import RelatedConfig
 from genotools.qc.plot_data import write_plot_data
@@ -353,98 +353,86 @@ def verify_kinship(
 
         # Convert to bfile if needed (KING requires bfiles)
         bfile_data = data.ensure_bfile(out_path.parent / f"{out_path.name}_bfile")
+        try:
+            # Output files
+            temp = out_path.parent / f"{out_path.name}_temp"
+            same_fid_unrelated = out_path.parent / f"{out_path.name}_same_fid.unrelated"
+            diff_fid_related = out_path.parent / f"{out_path.name}_diff_fid.related"
 
-        # Output files
-        temp = out_path.parent / f"{out_path.name}_temp"
-        same_fid_unrelated = out_path.parent / f"{out_path.name}_same_fid.unrelated"
-        diff_fid_related = out_path.parent / f"{out_path.name}_diff_fid.related"
+            # Get KING executable
+            king_exec = get_king()
+            if king_exec is None:
+                raise QCError("KING executable not found")
 
-        # Get KING executable
-        king_exec = get_king()
-        if king_exec is None:
-            raise QCError("KING executable not found")
+            # Run KING
+            king_cmd = [
+                str(king_exec),
+                "-b",
+                f"{bfile_data.path}.bed",
+                "--related",
+                "--build",
+                "--degree",
+                "3",
+                "--prefix",
+                str(temp),
+            ]
+            run_command(king_cmd, tool_name="king", check=True)
 
-        # Run KING
-        king_cmd = [
-            str(king_exec),
-            "-b",
-            f"{bfile_data.path}.bed",
-            "--related",
-            "--build",
-            "--degree",
-            "3",
-            "--prefix",
-            str(temp),
-        ]
-        run_command(king_cmd, tool_name="king", check=True)
+            # Process results
+            third_deg_cutoff = 0.0442
+            num_same_fid_unrelated = 0
+            num_diff_fid_related = 0
 
-        # Process results
-        third_deg_cutoff = 0.0442
-        num_same_fid_unrelated = 0
-        num_diff_fid_related = 0
+            kin0_file = Path(f"{temp}.kin0")
+            kin_file = Path(f"{temp}.kin")
 
-        kin0_file = Path(f"{temp}.kin0")
-        kin_file = Path(f"{temp}.kin")
+            if kin0_file.exists() or kin_file.exists():
+                # Different FID but related
+                if kin0_file.exists():
+                    kin0_file.rename(diff_fid_related)
+                    num_diff_fid_related = sum(1 for _ in open(diff_fid_related)) - 1
 
-        if kin0_file.exists() or kin_file.exists():
-            # Different FID but related
-            if kin0_file.exists():
-                kin0_file.rename(diff_fid_related)
-                num_diff_fid_related = sum(1 for _ in open(diff_fid_related)) - 1
+                # Same FID but unrelated
+                if kin_file.exists():
+                    kin = pd.read_csv(kin_file, sep=r"\s+")
+                    unrelated = kin[kin["Kinship"] <= third_deg_cutoff]
+                    unrelated.to_csv(same_fid_unrelated, sep="\t", header=True, index=False)
+                    num_same_fid_unrelated = len(unrelated)
 
-            # Same FID but unrelated
-            if kin_file.exists():
-                kin = pd.read_csv(kin_file, sep=r"\s+")
-                unrelated = kin[kin["Kinship"] <= third_deg_cutoff]
-                unrelated.to_csv(same_fid_unrelated, sep="\t", header=True, index=False)
-                num_same_fid_unrelated = len(unrelated)
+                # Cleanup temp files
+                for temp_file in [
+                    kin_file,
+                    Path(f"{temp}.seg"),
+                    temp.parent / f"{temp.name}X.kin",
+                    temp.parent / f"{temp.name}X.kin0",
+                    Path(f"{temp}.segments.gz"),
+                    temp.parent / f"{temp.name}allsegs.txt",
+                    temp.parent / f"{temp.name}build.log",
+                    temp.parent / f"{temp.name}updateids.txt",
+                    temp.parent / f"{temp.name}updateparents.txt",
+                ]:
+                    if temp_file.exists():
+                        temp_file.unlink()
 
-            # Cleanup temp files
-            for temp_file in [
-                kin_file,
-                Path(f"{temp}.seg"),
-                temp.parent / f"{temp.name}X.kin",
-                temp.parent / f"{temp.name}X.kin0",
-                Path(f"{temp}.segments.gz"),
-                temp.parent / f"{temp.name}allsegs.txt",
-                temp.parent / f"{temp.name}build.log",
-                temp.parent / f"{temp.name}updateids.txt",
-                temp.parent / f"{temp.name}updateparents.txt",
-            ]:
-                if temp_file.exists():
-                    temp_file.unlink()
+                logger.info(
+                    f"Kinship verification complete: "
+                    f"{num_same_fid_unrelated} same-FID unrelated pairs, "
+                    f"{num_diff_fid_related} different-FID related pairs"
+                )
 
-            # Cleanup bfiles if we created them
-            if bfile_data.path != data.path:
-                for ext in [".bed", ".bim", ".fam"]:
-                    bfile = Path(f"{bfile_data.path}{ext}")
-                    if bfile.exists():
-                        bfile.unlink()
-
-            logger.info(
-                f"Kinship verification complete: "
-                f"{num_same_fid_unrelated} same-FID unrelated pairs, "
-                f"{num_diff_fid_related} different-FID related pairs"
-            )
-
-            return FilterResult(
-                output=data,  # No samples removed
-                samples_removed=0,
-                variants_removed=0,
-                metrics={
-                    "same_fid_unrelated_count": num_same_fid_unrelated,
-                    "diff_fid_related_count": num_diff_fid_related,
-                },
-                log="",
-                pruned_samples_file=None,
-                step_name=step_name,
-            )
-        else:
-            # Cleanup bfiles if we created them
-            if bfile_data.path != data.path:
-                for ext in [".bed", ".bim", ".fam"]:
-                    bfile = Path(f"{bfile_data.path}{ext}")
-                    if bfile.exists():
-                        bfile.unlink()
-
-            raise QCError("KING relatedness analysis failed")
+                return FilterResult(
+                    output=data,  # No samples removed
+                    samples_removed=0,
+                    variants_removed=0,
+                    metrics={
+                        "same_fid_unrelated_count": num_same_fid_unrelated,
+                        "diff_fid_related_count": num_diff_fid_related,
+                    },
+                    log="",
+                    pruned_samples_file=None,
+                    step_name=step_name,
+                )
+            else:
+                raise QCError("KING relatedness analysis failed")
+        finally:
+            cleanup_bfile(data, bfile_data)

@@ -495,3 +495,27 @@ class GenotypeData:
             f"GenotypeData({self.path}, format={self.format}, "
             f"samples={self.sample_count}, variants={self.variant_count})"
         )
+
+
+def cleanup_bfile(data: GenotypeData, bfile_data: GenotypeData) -> None:
+    """Remove the temporary bfile ``ensure_bfile`` made, and its work directory.
+
+    Does nothing when ``ensure_bfile`` returned ``data`` itself (the input was
+    already a bfile), so a caller's own files are never touched. The work
+    directory is removed only once empty, so it is safe to call from a
+    ``finally`` whether or not the conversion or the step that followed it
+    succeeded.
+
+    Args:
+        data: The step's input, as passed to ``ensure_bfile``.
+        bfile_data: What ``ensure_bfile`` returned.
+    """
+    if bfile_data.path == data.path:
+        return
+
+    for ext in (".bed", ".bim", ".fam"):
+        Path(f"{bfile_data.path}{ext}").unlink(missing_ok=True)
+
+    work_dir = bfile_data.path.parent
+    if work_dir.is_dir() and not any(work_dir.iterdir()):
+        work_dir.rmdir()
